@@ -1,0 +1,292 @@
+#!/usr/bin/env bash
+# =============================================================================
+# sc-dl — SoundCloud batch downloader
+# Powered by: yt-dlp (github.com/yt-dlp/yt-dlp)
+#
+# Usage:
+#   sc-dl <url>                        download a single track
+#   sc-dl -f links.txt                 download all tracks from a file
+#   sc-dl -f links.txt -o ~/Music      save to a specific folder
+#   sc-dl -f links.txt --dry-run       preview what would be downloaded
+#   sc-dl --install                    install / update yt-dlp
+#   sc-dl --update                     update yt-dlp
+# =============================================================================
+
+set -euo pipefail
+
+# ── Paths ────────────────────────────────────────────────────────────────────
+YTDLP_BIN="$(command -v yt-dlp 2>/dev/null || echo "$HOME/.local/bin/yt-dlp")"
+OUT_BASE="$(pwd)/sc-downloads"
+
+# ── Colors ───────────────────────────────────────────────────────────────────
+if [[ -t 1 ]]; then
+  GRN='\033[0;32m' YLW='\033[0;33m' RED='\033[0;31m'
+  BLU='\033[0;34m' CYN='\033[0;36m' BLD='\033[1m' RST='\033[0m'
+else
+  GRN='' YLW='' RED='' BLU='' CYN='' BLD='' RST=''
+fi
+
+log_info() { echo -e "${BLU}[*]${RST} $*"; }
+log_ok()   { echo -e "${GRN}[+]${RST} $*"; }
+log_warn() { echo -e "${YLW}[!]${RST} $*"; }
+log_err()  { echo -e "${RED}[!]${RST} $*"; }
+
+# ── Help ─────────────────────────────────────────────────────────────────────
+show_help() {
+  echo -e "${BLD}sc-dl${RST} — SoundCloud batch downloader"
+  echo ""
+  echo -e "${BLD}USAGE${RST}"
+  echo "  sc-dl <url>                        Download a single track"
+  echo "  sc-dl -f <file>                    Download all tracks from a links file"
+  echo "  sc-dl --install | --update         Install or update yt-dlp"
+  echo ""
+  echo -e "${BLD}OPTIONS${RST}"
+  echo "  -f, --file <path>      Text file with one SoundCloud URL per line"
+  echo "  -o, --output <dir>     Output directory (default: ./sc-downloads)"
+  echo "  --format <fmt>         Audio format: mp3 | m4a | flac | wav | best (default: mp3)"
+  echo "  --quality <q>          Audio quality 0–9, 0=best (default: 0)"
+  echo "  --dry-run              Show which URLs would be downloaded, don't download"
+  echo "  --cookies <file>       Cookies file for age-restricted / private tracks"
+  echo "  -v, --verbose          Verbose yt-dlp output"
+  echo "  -h, --help             Show this help"
+  echo ""
+  echo -e "${BLD}EXAMPLES${RST}"
+  echo "  sc-dl \"https://soundcloud.com/alafasy/ana-al-abdu\""
+  echo "  sc-dl -f soundcloud_links.txt"
+  echo "  sc-dl -f soundcloud_links.txt -o ~/Music --format flac"
+  echo "  sc-dl -f soundcloud_links.txt --dry-run"
+}
+
+# ── Install / Update ─────────────────────────────────────────────────────────
+do_install() {
+  log_info "Installing / updating yt-dlp..."
+  mkdir -p "$HOME/.local/bin"
+
+  # 1) pacman (Arch / Manjaro)
+  if command -v pacman &>/dev/null; then
+    log_info "Arch detected — installing via pacman..."
+    sudo pacman -S --noconfirm yt-dlp
+    log_ok "yt-dlp installed via pacman."
+
+  # 2) pipx (safe on any distro with externally-managed Python)
+  elif command -v pipx &>/dev/null; then
+    log_info "Installing via pipx..."
+    pipx install yt-dlp || pipx upgrade yt-dlp
+    log_ok "yt-dlp installed via pipx."
+
+  # 3) pip with --break-system-packages (last resort before binary)
+  elif command -v pip3 &>/dev/null; then
+    log_info "Installing via pip..."
+    pip3 install -q --upgrade --break-system-packages yt-dlp
+    log_ok "yt-dlp installed via pip."
+
+  # 4) Download standalone binary directly from GitHub
+  else
+    log_info "Downloading yt-dlp binary from GitHub..."
+    curl -fsSL \
+      "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp" \
+      -o "$HOME/.local/bin/yt-dlp"
+    chmod +x "$HOME/.local/bin/yt-dlp"
+    log_ok "yt-dlp binary saved to $HOME/.local/bin/yt-dlp"
+    log_info "Make sure $HOME/.local/bin is in your PATH."
+  fi
+
+  # Re-resolve path after install so the rest of the session uses it
+  YTDLP_BIN="$(command -v yt-dlp 2>/dev/null || echo "$HOME/.local/bin/yt-dlp")"
+  log_ok "Done! Try: sc-dl \"https://soundcloud.com/artist/track\""
+}
+
+# ── Check install ─────────────────────────────────────────────────────────────
+check_install() {
+  if [[ ! -x "$YTDLP_BIN" ]]; then
+    log_err "yt-dlp not found. Run: sc-dl --install"
+    exit 1
+  fi
+}
+
+# ── Validate audio format ─────────────────────────────────────────────────────
+validate_format() {
+  local fmt="$1"
+  case "$fmt" in
+    mp3|m4a|flac|wav|opus|vorbis|best) ;;
+    *)
+      log_err "Unsupported format: '$fmt'. Choose: mp3 | m4a | flac | wav | opus | vorbis | best"
+      exit 1
+      ;;
+  esac
+}
+
+# ── Validate audio quality ────────────────────────────────────────────────────
+validate_quality() {
+  local q="$1"
+  if ! [[ "$q" =~ ^[0-9]$ ]]; then
+    log_err "Quality must be a single digit 0–9 (0=best). Got: '$q'"
+    exit 1
+  fi
+}
+
+# ── Validate a single SoundCloud track URL ────────────────────────────────────
+validate_url() {
+  local url="$1"
+  if ! echo "$url" | grep -qE '^https://soundcloud\.com/[^/]+/[^/]+$'; then
+    log_err "Not a valid SoundCloud track URL: $url"
+    log_info "Expected format: https://soundcloud.com/<user>/<track>"
+    exit 1
+  fi
+}
+
+# ── Filter valid track URLs from a file ──────────────────────────────────────
+# Keeps only lines that look like actual track URLs:
+#   https://soundcloud.com/<user>/<track>
+# Skips: profiles, feed, upload, notifications, checkout, charts, etc.
+filter_tracks() {
+  local file="$1"
+  grep -E '^https://soundcloud\.com/[^/]+/[^/]+$' "$file" \
+  | grep -vE 'soundcloud\.com/(feed|upload|notifications|messages|artists|charts|terms-of-use|imprint|getstarted|company|transparency)' \
+  | grep -vE 'checkout\.soundcloud\.com' \
+  || true  # don't fail if nothing matches
+}
+
+# ══ Entry point ═══════════════════════════════════════════════════════════════
+
+[[ $# -eq 0 ]] && { show_help; exit 0; }
+
+case "${1:-}" in
+  --install|-i) do_install; exit 0 ;;
+  --update|-u)  do_install; exit 0 ;;
+  --help|-h)    show_help;  exit 0 ;;
+esac
+
+check_install
+
+# ── Defaults ──────────────────────────────────────────────────────────────────
+LINKS_FILE=""
+SINGLE_URL=""
+AUDIO_FORMAT="mp3"
+AUDIO_QUALITY="0"
+DRY_RUN=0
+VERBOSE=0
+COOKIES=""
+
+# ── Parse args ────────────────────────────────────────────────────────────────
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -f|--file)      LINKS_FILE="$2";    shift 2 ;;
+    -o|--output)    OUT_BASE="$2";      shift 2 ;;
+    --format)       AUDIO_FORMAT="$2";  shift 2 ;;
+    --quality)      AUDIO_QUALITY="$2"; shift 2 ;;
+    --cookies)      COOKIES="$2";       shift 2 ;;
+    --dry-run)      DRY_RUN=1;          shift   ;;
+    -v|--verbose)   VERBOSE=1;          shift   ;;
+    http*)          SINGLE_URL="$1";    shift   ;;
+    *)  log_err "Unknown option: $1"; show_help; exit 1 ;;
+  esac
+done
+
+# ── Validate options ──────────────────────────────────────────────────────────
+validate_format  "$AUDIO_FORMAT"
+validate_quality "$AUDIO_QUALITY"
+
+if [[ -z "$LINKS_FILE" && -z "$SINGLE_URL" ]]; then
+  log_err "No URL or file specified."
+  echo "    Use: sc-dl <url>  OR  sc-dl -f links.txt"
+  exit 1
+fi
+
+if [[ -n "$LINKS_FILE" && ! -f "$LINKS_FILE" ]]; then
+  log_err "File not found: $LINKS_FILE"
+  exit 1
+fi
+
+if [[ -n "$COOKIES" && ! -f "$COOKIES" ]]; then
+  log_err "Cookies file not found: $COOKIES"
+  exit 1
+fi
+
+# ── Build URL list ────────────────────────────────────────────────────────────
+declare -a URLS=()
+
+if [[ -n "$SINGLE_URL" ]]; then
+  validate_url "$SINGLE_URL"
+  URLS=("$SINGLE_URL")
+elif [[ -n "$LINKS_FILE" ]]; then
+  mapfile -t URLS < <(filter_tracks "$LINKS_FILE")
+fi
+
+TOTAL="${#URLS[@]}"
+
+if [[ $TOTAL -eq 0 ]]; then
+  log_warn "No valid SoundCloud track URLs found."
+  log_info "Make sure URLs look like: https://soundcloud.com/<user>/<track>"
+  exit 0
+fi
+
+# ── Dry run ───────────────────────────────────────────────────────────────────
+if [[ $DRY_RUN -eq 1 ]]; then
+  echo -e "${BLD}sc-dl — dry run${RST} (${CYN}${TOTAL} tracks${RST})"
+  echo ""
+  for url in "${URLS[@]}"; do
+    echo -e "  ${GRN}→${RST} $url"
+  done
+  echo ""
+  log_info "Run without --dry-run to download."
+  exit 0
+fi
+
+mkdir -p "$OUT_BASE"
+
+# ── Print summary ─────────────────────────────────────────────────────────────
+echo -e "${BLD}sc-dl${RST}"
+echo -e "  ${CYN}Tracks${RST}   : $TOTAL"
+echo -e "  ${CYN}Format${RST}   : $AUDIO_FORMAT"
+echo -e "  ${CYN}Quality${RST}  : $AUDIO_QUALITY"
+echo -e "  ${CYN}Output${RST}   : $OUT_BASE"
+echo ""
+
+# ── Build base yt-dlp command ─────────────────────────────────────────────────
+YTDLP_CMD=(
+  "$YTDLP_BIN"
+  --extract-audio
+  --audio-format    "$AUDIO_FORMAT"
+  --audio-quality   "$AUDIO_QUALITY"
+  --output          "$OUT_BASE/%(uploader)s - %(title)s.%(ext)s"
+  --no-playlist
+  --ignore-errors
+  --no-warnings
+  --embed-thumbnail
+  --add-metadata
+  --sleep-interval  1
+)
+
+[[ -n "$COOKIES"  ]] && YTDLP_CMD+=("--cookies" "$COOKIES")
+[[ $VERBOSE -eq 1 ]] && YTDLP_CMD+=("--verbose") || YTDLP_CMD+=("--quiet" "--progress")
+
+# ── Trap Ctrl+C ───────────────────────────────────────────────────────────────
+_interrupted=0
+trap '_interrupted=1; echo ""; log_warn "Interrupted! Stopping after current track..."; ' INT
+
+# ── Download loop ─────────────────────────────────────────────────────────────
+DONE=0
+FAILED=0
+
+for url in "${URLS[@]}"; do
+  [[ $_interrupted -eq 1 ]] && break
+
+  log_info "($((DONE + FAILED + 1))/${TOTAL}) $url"
+
+  if "${YTDLP_CMD[@]}" "$url"; then
+    DONE=$((DONE + 1))
+    log_ok "Done"
+  else
+    FAILED=$((FAILED + 1))
+    log_warn "Failed: $url"
+  fi
+done
+
+# ── Summary ───────────────────────────────────────────────────────────────────
+echo ""
+if [[ $_interrupted -eq 1 ]]; then
+  log_warn "Download interrupted."
+fi
+
+log_ok "${BLD}${DONE} downloaded${RST}, ${FAILED} failed — saved to: ${CYN}${OUT_BASE}${RST}"
