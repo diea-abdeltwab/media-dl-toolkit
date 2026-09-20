@@ -15,7 +15,8 @@
 #   youtube-dl <url> --items 1,3,5         download specific videos from a playlist
 #   youtube-dl <url> --items 2-7           download a range of videos from a playlist
 #   youtube-dl <url> --items 1,3-5,9       download mixed selection from a playlist
-#   youtube-dl --install                   install / update yt-dlp
+#   youtube-dl --update                    update EVERYTHING (yt-dlp, Deno, checks, live test)
+#   youtube-dl --install                   alias of --update
 #   youtube-dl --check                     check all dependencies
 #   youtube-dl --help                      show this help
 # =============================================================================
@@ -36,13 +37,29 @@ log_warn() { echo -e "${YLW}[!]${RST} $*"; }
 log_err()  { echo -e "${RED}[!]${RST} $*" >&2; }
 die()      { log_err "$*"; exit 1; }
 
+# ── PATH ──────────────────────────────────────────────────────────────────────
+# yt-dlp must find Deno (YouTube JS challenge) and must be the pip/pipx copy, not
+# an older system one. Do not depend on the user's shell rc for either.
+for _d in "$HOME/.deno/bin" "$HOME/.local/bin"; do
+  if [[ -d "$_d" ]]; then PATH="$_d:$PATH"; fi
+done
+export PATH
+
+# ── YouTube extractor workaround ────────────────────────────────────────────
+# Some formats (usually the higher-res ones) are only advertised by the "tv"
+# player client, whose stream URLs now require a PO token. Without one, those
+# specific format IDs 403 while every other client's formats download fine.
+# Excluding "tv" makes yt-dlp resolve URLs from clients that don't need a
+# token, at the cost of not seeing a few tv-only formats.
+YTDLP_EXTRA_ARGS=(--extractor-args "youtube:player_client=default,-tv")
+
 # ── Help ──────────────────────────────────────────────────────────────────────
 show_help() {
   echo -e "${BLD}youtube-dl${RST} — YouTube Download Manager"
   echo ""
   echo -e "${BLD}USAGE${RST}"
   echo "  youtube-dl [url] [options]"
-  echo "  youtube-dl --install | --check | --help"
+  echo "  youtube-dl --update | --check | --help"
   echo ""
   echo -e "${BLD}OPTIONS${RST}"
   echo "  -q, --quality <res>      Target height: 2160 | 1440 | 1080 | 720 | 480"
@@ -55,7 +72,8 @@ show_help() {
   echo "  -h, --help               Show this help"
   echo ""
   echo -e "${BLD}COMMANDS${RST}"
-  echo "  --install                Install or update yt-dlp via pip/pipx"
+  echo "  -U, --update             Update yt-dlp (+JS solver), Deno, verify ffmpeg, run a live test"
+  echo "      --install            Alias of --update"
   echo "  --check                  Verify all dependencies are installed"
   echo ""
   echo -e "${BLD}EXAMPLES${RST}"
@@ -69,25 +87,222 @@ show_help() {
   echo '  youtube-dl "https://www.youtube.com/watch?v=vsmKEGbBugA" -o ~/Videos'
 }
 
-# ── Install / Update ──────────────────────────────────────────────────────────
-do_install() {
-  log_info "Installing / updating yt-dlp..."
+# ── Update everything ────────────────────────────────────────────────────────
+# `youtube-dl --update` brings the whole download stack to a working state:
+#   1. python + pip/pipx present
+#   2. yt-dlp updated to the newest release, WITH the [default] extras (this
+#      pulls yt-dlp-ejs, the JS solver scripts; without it, pip/pipx installs
+#      can't solve YouTube's JS challenge even when Deno is present)
+#   3. Deno present and recent enough (yt-dlp-ejs needs Deno >= 2.3)
+#   4. ffmpeg present (merging video+audio)
+#   5. live test: format listing + a 1 KB range request against a real stream,
+#      using the SAME extractor args as real downloads, so a 403 is caught here
+#      instead of half-way through a playlist.
+UPDATE_PROBLEMS=()
+_problem() { UPDATE_PROBLEMS+=("$1"); }
+
+# Which tool owns the current yt-dlp install? Updating with a different one
+# would create a second copy that shadows the first.
+_ytdlp_manager() {
+  local pipx_list=""
   if command -v pipx &>/dev/null; then
-    pipx install yt-dlp 2>/dev/null || pipx upgrade yt-dlp
-  elif command -v pip3 &>/dev/null; then
-    pip3 install -q --upgrade --break-system-packages yt-dlp 2>/dev/null \
-      || pip3 install -q --upgrade yt-dlp
-  elif command -v pip &>/dev/null; then
-    pip install -q --upgrade --break-system-packages yt-dlp 2>/dev/null \
-      || pip install -q --upgrade yt-dlp
+    pipx_list="$(pipx list --short 2>/dev/null)"
+    if grep -q '^yt-dlp ' <<< "$pipx_list"; then echo pipx; return; fi
+  fi
+  if command -v pip3 &>/dev/null && pip3 show yt-dlp &>/dev/null; then echo pip3; return; fi
+  if command -v pip  &>/dev/null && pip  show yt-dlp &>/dev/null; then echo pip;  return; fi
+  # Not installed yet: prefer pipx (isolated), then pip.
+  if command -v pipx &>/dev/null; then echo pipx; return; fi
+  if command -v pip3 &>/dev/null; then echo pip3; return; fi
+  if command -v pip  &>/dev/null; then echo pip;  return; fi
+  echo none
+}
+
+_update_ytdlp() {
+  local mgr="$1" logf="$2"
+  case "$mgr" in
+    pipx)
+      pipx install --force "yt-dlp[default]" &>"$logf"
+      ;;
+    pip3|pip)
+      "$mgr" install -q --upgrade --no-cache-dir --break-system-packages "yt-dlp[default]" &>"$logf" \
+        || "$mgr" install -q --upgrade --no-cache-dir "yt-dlp[default]" &>>"$logf"
+      ;;
+  esac
+}
+
+_update_deno() {
+  local logf="$1" dv installer
+  if command -v deno &>/dev/null; then
+    if [[ "$(command -v deno)" == "$HOME/.deno/bin/deno" ]]; then
+      log_info "Updating Deno (official install in ~/.deno)..."
+      deno upgrade -q &>>"$logf" || log_warn "deno upgrade failed (see $logf)"
+    else
+      log_info "Deno is managed by your package manager — update it with: sudo pacman -Syu"
+    fi
   else
-    die "pip / pipx not found — install Python first, then re-run --install"
+    log_warn "Deno not found — installing the official build into ~/.deno ..."
+    # Download first, run second: a truncated download must never be executed.
+    installer="$(mktemp -t deno-install.XXXXXX)"
+    if curl -fsSL --max-time 60 -o "$installer" https://deno.land/install.sh \
+       && sh "$installer" </dev/null &>>"$logf"; then
+      :
+    else
+      log_err "Deno install failed (see $logf). Alternative: sudo pacman -S deno"
+    fi
+    rm -f "$installer"
+    if [[ -d "$HOME/.deno/bin" ]]; then PATH="$HOME/.deno/bin:$PATH"; fi
+    hash -r
   fi
-  if ! command -v yt-dlp &>/dev/null; then
-    die "yt-dlp installed but not in PATH — add ~/.local/bin to your PATH and retry"
+
+  if ! command -v deno &>/dev/null; then
+    _problem "Deno missing"
+    return
   fi
-  log_ok "yt-dlp updated: $(yt-dlp --version)"
-  log_ok "Done! Try: youtube-dl \"https://youtu.be/...\""
+  dv="$(deno --version 2>/dev/null | awk 'NR==1 {print $2}')"
+  # yt-dlp-ejs requires Deno >= 2.3
+  if [[ -n "$dv" && "$(printf '%s\n2.3.0\n' "$dv" | sort -V | head -n1)" != "2.3.0" ]]; then
+    log_err "Deno $dv is too old for yt-dlp's JS solver (needs >= 2.3)."
+    _problem "Deno $dv is older than 2.3"
+  else
+    log_ok "Deno ${dv:-?} ($(command -v deno))"
+  fi
+}
+
+_live_test() {
+  local url="https://www.youtube.com/watch?v=jNQXAC9IVRw"  # "Me at the zoo"
+  local out rc surl code
+
+  log_info "Live test 1/2: listing formats with the same settings real downloads use..."
+  out="$(timeout 90 yt-dlp "${YTDLP_EXTRA_ARGS[@]}" --no-playlist -F "$url" 2>&1)"
+  rc=$?
+  if [[ $rc -ne 0 ]] || ! grep -q 'https' <<< "$out"; then
+    log_err "Format listing failed. Last lines:"
+    tail -n 8 <<< "$out" | sed 's/^/    /'
+    if grep -qiE 'sign in to confirm|not a bot' <<< "$out"; then
+      log_warn "YouTube wants a login on this network. Try: yt-dlp --cookies-from-browser firefox <url>"
+      _problem "YouTube requires cookies/login on this network"
+    else
+      _problem "Format listing fails after full update"
+    fi
+    return
+  fi
+  if grep -qiE 'JavaScript runtime|EJS|challenge|skipped as they are missing a url' <<< "$out"; then
+    log_warn "yt-dlp reports JS-challenge trouble (some formats will be missing or 403):"
+    grep -iE 'JavaScript runtime|EJS|challenge|skipped as they are missing a url' <<< "$out" | head -n 3 | sed 's/^/    /'
+    _problem "JS challenge solver not working (Deno / yt-dlp-ejs)"
+    return
+  fi
+  log_ok "Formats listed, no JS-challenge warnings."
+
+  if ! command -v curl &>/dev/null; then
+    log_warn "curl not found — skipping stream probe."
+    return
+  fi
+  log_info "Live test 2/2: requesting the first KB of a real stream (catches 403s)..."
+  surl="$(timeout 90 yt-dlp "${YTDLP_EXTRA_ARGS[@]}" --no-playlist -f 'bv*[height<=360]/b' -g "$url" 2>/dev/null | head -n1)"
+  if [[ -z "$surl" ]]; then
+    log_err "Could not resolve a stream URL."
+    _problem "No stream URL resolved"
+    return
+  fi
+  code="$(curl -s -o /dev/null -r 0-1023 -w '%{http_code}' --max-time 20 "$surl")"
+  if [[ "$code" == "200" || "$code" == "206" ]]; then
+    log_ok "Stream reachable (HTTP $code). Downloads should work."
+  else
+    log_err "Stream request returned HTTP ${code:-000}."
+    _problem "Stream URL returns HTTP ${code:-000} (403 = PO token / JS challenge problem)"
+  fi
+}
+
+do_update() {
+  # Must survive individual failures and report them all at the end, so this
+  # function deliberately runs without errexit/pipefail.
+  set +e +o pipefail
+  UPDATE_PROBLEMS=()
+  local mgr ver latest logf
+  logf="$(mktemp -t youtube-dl-update.XXXXXX)"
+
+  echo -e "${BLD}== youtube-dl --update ==${RST}"
+  log_info "Details are logged to $logf"
+  echo ""
+
+  # 1. Python toolchain
+  log_info "[1/5] Python toolchain"
+  if command -v python3 &>/dev/null; then
+    log_ok "$(python3 --version 2>&1)"
+  else
+    log_err "python3 not found. On Arch/Omarchy: sudo pacman -S python python-pip python-pipx"
+    _problem "python3 missing"
+  fi
+  mgr="$(_ytdlp_manager)"
+  if [[ "$mgr" == none ]]; then
+    log_err "No pip/pipx found. On Arch/Omarchy: sudo pacman -S python-pipx"
+    _problem "pip/pipx missing"
+  else
+    log_ok "yt-dlp is managed with: $mgr"
+  fi
+
+  # 2. yt-dlp
+  log_info "[2/5] yt-dlp"
+  if [[ "$mgr" != none ]]; then
+    if _update_ytdlp "$mgr" "$logf"; then
+      log_ok "Package install/upgrade finished."
+    else
+      log_err "yt-dlp install failed — see $logf"
+      _problem "yt-dlp install failed"
+    fi
+  fi
+  hash -r
+  if command -v yt-dlp &>/dev/null; then
+    ver="$(yt-dlp --version 2>/dev/null)"
+    log_ok "yt-dlp $ver ($(command -v yt-dlp))"
+    latest="$(curl -fsSL --max-time 8 https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest 2>/dev/null \
+              | grep -m1 '"tag_name"' | sed -E 's/.*"tag_name": *"([^"]+)".*/\1/')"
+    if [[ -n "$latest" && "$ver" != "$latest" ]]; then
+      log_warn "Installed $ver differs from newest GitHub release $latest (a nightly, or PyPI lagging by a day)."
+    fi
+    if [[ "$(command -v yt-dlp)" == /usr/* ]]; then
+      log_warn "A system-package yt-dlp is being used, not the pip/pipx one. Remove it with: sudo pacman -Rns yt-dlp"
+    fi
+  else
+    log_err "yt-dlp is not on PATH after the update (expected in ~/.local/bin)."
+    _problem "yt-dlp not on PATH"
+  fi
+
+  # 3. Deno
+  log_info "[3/5] Deno (JS runtime for YouTube's challenge)"
+  _update_deno "$logf"
+
+  # 4. ffmpeg
+  log_info "[4/5] ffmpeg"
+  if command -v ffmpeg &>/dev/null; then
+    log_ok "$(ffmpeg -version 2>/dev/null | awk 'NR==1 {print $1, $3}') — updated by your system upgrades (sudo pacman -Syu)"
+  else
+    log_err "ffmpeg not found. Install with: sudo pacman -S ffmpeg"
+    _problem "ffmpeg missing"
+  fi
+
+  # 5. Live test
+  log_info "[5/5] Live test"
+  if command -v yt-dlp &>/dev/null; then
+    _live_test
+  else
+    log_warn "Skipped (yt-dlp unavailable)."
+  fi
+
+  # Summary
+  echo ""
+  echo -e "${BLD}== Summary ==${RST}"
+  if [[ ${#UPDATE_PROBLEMS[@]} -eq 0 ]]; then
+    log_ok "Everything is up to date and verified. Try: youtube-dl \"https://youtu.be/...\""
+    return 0
+  fi
+  log_err "Unresolved issues:"
+  local p
+  for p in "${UPDATE_PROBLEMS[@]}"; do echo -e "  ${RED}-${RST} $p"; done
+  log_warn "Full log: $logf"
+  return 1
 }
 
 # ── Dependency check ──────────────────────────────────────────────────────────
@@ -101,6 +316,11 @@ do_check() {
       ok=0
     fi
   done
+  if command -v deno &>/dev/null; then
+    log_ok "deno found ($(command -v deno)) — needed for YouTube's JS challenge"
+  else
+    log_warn "deno NOT found — YouTube downloads may 403 or miss formats. Run: youtube-dl --update"
+  fi
   if [[ $ok -eq 1 ]]; then
     log_ok "All dependencies satisfied."
   else
@@ -111,23 +331,15 @@ do_check() {
 
 # ── Early dispatch ────────────────────────────────────────────────────────────
 case "${1:-}" in
-  --install|-i) do_install; exit 0 ;;
+  --update|-U|--install|-i) do_update; exit $? ;;
   --help|-h)    show_help;  exit 0 ;;
   --check)      do_check;   exit 0 ;;
 esac
 
 # ── Fail-fast dependency check ────────────────────────────────────────────────
 for dep in yt-dlp ffmpeg; do
-  command -v "$dep" &>/dev/null || die "Missing dependency: $dep — run: youtube-dl --check"
+  command -v "$dep" &>/dev/null || die "Missing dependency: $dep — run: youtube-dl --check (or youtube-dl --update)"
 done
-
-# ── YouTube extractor workaround ────────────────────────────────────────────
-# Some formats (usually the higher-res ones) are only advertised by the "tv"
-# player client, whose stream URLs now require a PO token. Without one, those
-# specific format IDs 403 while every other client's formats download fine.
-# Excluding "tv" makes yt-dlp resolve URLs from clients that don't need a
-# token, at the cost of not seeing a few tv-only formats.
-YTDLP_EXTRA_ARGS=(--extractor-args "youtube:player_client=default,-tv")
 
 # ── Human-readable size ───────────────────────────────────────────────────────
 fmt_size() {
@@ -546,11 +758,11 @@ if [[ "$_rc" -ne 0 ]]; then
     log_warn "The rest of the playlist downloaded fine and is saved in: ${OUT_DIR}"
     log_warn "Retry just the failed ones with:"
     log_warn "  youtube-dl '$URL' --items ${FAILED_ITEMS} -q ${CHOSEN_HEIGHT}"
-    log_warn "Still failing after a retry? Update yt-dlp (youtube-dl --install) and make sure Deno is installed: https://deno.land/install.sh"
+    log_warn "Still failing after a retry? Update everything (youtube-dl --update) and make sure Deno is installed: https://deno.land/install.sh"
     exit 1
   else
     log_err "Download failed (exit $_rc)"
-    log_warn "If you saw '403: Forbidden': run 'youtube-dl --install' to update yt-dlp first (fixes most cases)."
+    log_warn "If you saw '403: Forbidden': run 'youtube-dl --update' first (fixes most cases)."
     log_warn "Still 403ing? Recent yt-dlp releases need Deno installed for YouTube's JS challenge: https://deno.land/install.sh"
     log_warn "Still failing on this quality only? Try one quality lower, or re-run with -v for the full log."
     exit 1
