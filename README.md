@@ -228,3 +228,4 @@ Released under the [MIT License](LICENSE).
 ![media-dl-toolkit footer](https://capsule-render.vercel.app/api?type=waving&color=0:0F2238,100:111214&height=100&section=footer)
 
 </div>
+
