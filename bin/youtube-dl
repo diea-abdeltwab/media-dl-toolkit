@@ -45,6 +45,37 @@ for _d in "$HOME/.deno/bin" "$HOME/.local/bin"; do
 done
 export PATH
 
+# ── Distro-aware hints (only used in messages) ───────────────────────────────
+if command -v dnf &>/dev/null; then
+  HINT_PY_INSTALL="sudo dnf install python3 python3-pip pipx"
+  HINT_PIPX_INSTALL="sudo dnf install pipx"
+  HINT_FFMPEG_INSTALL="sudo dnf install ffmpeg   (Fedora: enable RPM Fusion, then: sudo dnf swap ffmpeg-free ffmpeg --allowerasing)"
+  HINT_UPGRADE="sudo dnf upgrade"
+  HINT_REMOVE_YTDLP="sudo dnf remove yt-dlp"
+elif command -v pacman &>/dev/null; then
+  HINT_PY_INSTALL="sudo pacman -S python python-pip python-pipx"
+  HINT_PIPX_INSTALL="sudo pacman -S python-pipx"
+  HINT_FFMPEG_INSTALL="sudo pacman -S ffmpeg"
+  HINT_UPGRADE="sudo pacman -Syu"
+  HINT_REMOVE_YTDLP="sudo pacman -Rns yt-dlp"
+elif command -v apt &>/dev/null; then
+  HINT_PY_INSTALL="sudo apt install python3 python3-pip pipx"
+  HINT_PIPX_INSTALL="sudo apt install pipx"
+  HINT_FFMPEG_INSTALL="sudo apt install ffmpeg"
+  HINT_UPGRADE="sudo apt update && sudo apt upgrade"
+  HINT_REMOVE_YTDLP="sudo apt remove yt-dlp"
+else
+  HINT_PY_INSTALL="install python3, pip and pipx with your package manager"
+  HINT_PIPX_INSTALL="install pipx with your package manager"
+  HINT_FFMPEG_INSTALL="install ffmpeg with your package manager"
+  HINT_UPGRADE="your package manager's upgrade command"
+  HINT_REMOVE_YTDLP="remove the system yt-dlp package"
+fi
+
+# Only real yt-dlp warnings count as JS-challenge trouble. The informational
+# line "[jsc:deno] Solving JS challenges using deno" means the solver is WORKING.
+JS_WARN_RE='WARNING.*(JavaScript runtime|EJS|challenge solving failed|Remote components|skipped as they are missing a url)'
+
 # ── YouTube extractor workaround ────────────────────────────────────────────
 # Some formats (usually the higher-res ones) are only advertised by the "tv"
 # player client, whose stream URLs now require a PO token. Without one, those
@@ -122,6 +153,16 @@ _update_ytdlp() {
   local mgr="$1" logf="$2"
   case "$mgr" in
     pipx)
+      # After a Python upgrade the venv's interpreter disappears ("bad interpreter",
+      # exit 126) and pipx itself crashes trying to use it, so --force cannot
+      # repair it. Detect that and rebuild the venv from scratch.
+      local venv="${PIPX_HOME:-$HOME/.local/share/pipx}/venvs/yt-dlp"
+      if [[ -d "$venv" && ! -x "$venv/bin/python" ]]; then
+        log_warn "Broken pipx venv (its Python was removed by a system upgrade) — rebuilding..."
+        rm -rf "$venv"
+        rm -f "$HOME/.local/bin/yt-dlp"
+        hash -r
+      fi
       pipx install --force "yt-dlp[default]" &>"$logf"
       ;;
     pip3|pip)
@@ -138,7 +179,7 @@ _update_deno() {
       log_info "Updating Deno (official install in ~/.deno)..."
       deno upgrade -q &>>"$logf" || log_warn "deno upgrade failed (see $logf)"
     else
-      log_info "Deno is managed by your package manager — update it with: sudo pacman -Syu"
+      log_info "Deno is managed by your package manager — update it with: $HINT_UPGRADE"
     fi
   else
     log_warn "Deno not found — installing the official build into ~/.deno ..."
@@ -148,7 +189,7 @@ _update_deno() {
        && sh "$installer" </dev/null &>>"$logf"; then
       :
     else
-      log_err "Deno install failed (see $logf). Alternative: sudo pacman -S deno"
+      log_err "Deno install failed (see $logf). Manual install: https://docs.deno.com/runtime/getting_started/installation/"
     fi
     rm -f "$installer"
     if [[ -d "$HOME/.deno/bin" ]]; then PATH="$HOME/.deno/bin:$PATH"; fi
@@ -187,9 +228,9 @@ _live_test() {
     fi
     return
   fi
-  if grep -qiE 'JavaScript runtime|EJS|challenge|skipped as they are missing a url' <<< "$out"; then
+  if grep -qiE "$JS_WARN_RE" <<< "$out"; then
     log_warn "yt-dlp reports JS-challenge trouble (some formats will be missing or 403):"
-    grep -iE 'JavaScript runtime|EJS|challenge|skipped as they are missing a url' <<< "$out" | head -n 3 | sed 's/^/    /'
+    grep -iE "$JS_WARN_RE" <<< "$out" | head -n 3 | sed 's/^/    /'
     _problem "JS challenge solver not working (Deno / yt-dlp-ejs)"
     return
   fi
@@ -232,12 +273,12 @@ do_update() {
   if command -v python3 &>/dev/null; then
     log_ok "$(python3 --version 2>&1)"
   else
-    log_err "python3 not found. On Arch/Omarchy: sudo pacman -S python python-pip python-pipx"
+    log_err "python3 not found. Install it with: $HINT_PY_INSTALL"
     _problem "python3 missing"
   fi
   mgr="$(_ytdlp_manager)"
   if [[ "$mgr" == none ]]; then
-    log_err "No pip/pipx found. On Arch/Omarchy: sudo pacman -S python-pipx"
+    log_err "No pip/pipx found. Install it with: $HINT_PIPX_INSTALL"
     _problem "pip/pipx missing"
   else
     log_ok "yt-dlp is managed with: $mgr"
@@ -256,14 +297,19 @@ do_update() {
   hash -r
   if command -v yt-dlp &>/dev/null; then
     ver="$(yt-dlp --version 2>/dev/null)"
-    log_ok "yt-dlp $ver ($(command -v yt-dlp))"
+    if [[ -z "$ver" ]]; then
+      log_err "yt-dlp is on PATH ($(command -v yt-dlp)) but cannot run (broken venv after a Python upgrade?). Try: pipx reinstall-all"
+      _problem "yt-dlp installed but not runnable"
+    else
+      log_ok "yt-dlp $ver ($(command -v yt-dlp))"
+    fi
     latest="$(curl -fsSL --max-time 8 https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest 2>/dev/null \
               | grep -m1 '"tag_name"' | sed -E 's/.*"tag_name": *"([^"]+)".*/\1/')"
     if [[ -n "$latest" && "$ver" != "$latest" ]]; then
       log_warn "Installed $ver differs from newest GitHub release $latest (a nightly, or PyPI lagging by a day)."
     fi
     if [[ "$(command -v yt-dlp)" == /usr/* ]]; then
-      log_warn "A system-package yt-dlp is being used, not the pip/pipx one. Remove it with: sudo pacman -Rns yt-dlp"
+      log_warn "A system-package yt-dlp is being used, not the pip/pipx one. Remove it with: $HINT_REMOVE_YTDLP"
     fi
   else
     log_err "yt-dlp is not on PATH after the update (expected in ~/.local/bin)."
@@ -277,9 +323,9 @@ do_update() {
   # 4. ffmpeg
   log_info "[4/5] ffmpeg"
   if command -v ffmpeg &>/dev/null; then
-    log_ok "$(ffmpeg -version 2>/dev/null | awk 'NR==1 {print $1, $3}') — updated by your system upgrades (sudo pacman -Syu)"
+    log_ok "$(ffmpeg -version 2>/dev/null | awk 'NR==1 {print $1, $3}') — updated by your system upgrades ($HINT_UPGRADE)"
   else
-    log_err "ffmpeg not found. Install with: sudo pacman -S ffmpeg"
+    log_err "ffmpeg not found. Install with: $HINT_FFMPEG_INSTALL"
     _problem "ffmpeg missing"
   fi
 
@@ -341,6 +387,11 @@ for dep in yt-dlp ffmpeg; do
   command -v "$dep" &>/dev/null || die "Missing dependency: $dep — run: youtube-dl --check (or youtube-dl --update)"
 done
 
+# `command -v` only proves a file exists; a pipx shim whose Python vanished
+# still passes it and later dies with exit 126. Make sure it really runs.
+yt-dlp --version &>/dev/null \
+  || die "yt-dlp is installed but cannot run (broken pipx venv after a Python upgrade?) — fix: pipx reinstall-all  (or: youtube-dl --update)"
+
 # ── Human-readable size ───────────────────────────────────────────────────────
 fmt_size() {
   awk -v b="$1" -v c="${2:-1}" 'BEGIN {
@@ -362,6 +413,7 @@ run_with_progress() {
   local bar_w=30 rc_file rc fail_file
   rc_file=$(mktemp)
   fail_file=$(mktemp)
+  RUN_LOG=$(mktemp -t youtube-dl-run.XXXXXX)
 
   # Wrapping yt-dlp in a subshell that always exits 0 (after saving the real
   # exit code to a file) keeps `set -e`/`pipefail` from killing the script
@@ -371,6 +423,7 @@ run_with_progress() {
   # item numbers, like the exit code above, are recorded to a temp file
   # instead of a variable.
   { yt-dlp "$@" 2>&1; echo $? > "$rc_file"; } \
+  | tee "$RUN_LOG" \
   | while IFS= read -r line; do
       if [[ "$line" =~ ([0-9]+\.[0-9]+)%.*at[[:space:]]+([0-9.]+\ ?[KMG]iB/s).*ETA[[:space:]]+([0-9:]+) ]]; then
         pct="${BASH_REMATCH[1]}"; spd="${BASH_REMATCH[2]}"; eta="${BASH_REMATCH[3]}"
@@ -395,7 +448,7 @@ run_with_progress() {
         printf "\n"; log_err "${line#*ERROR: }"
         [[ -n "${cur_idx:-}" ]] && echo "$cur_idx" >> "$fail_file"
       fi
-    done
+    done || true   # a failed last test inside the loop must not abort under set -e
 
   printf "\n"
   rc=$(cat "$rc_file" 2>/dev/null || echo 1)
@@ -403,6 +456,14 @@ run_with_progress() {
   FAILED_ITEMS=""
   [[ -s "$fail_file" ]] && FAILED_ITEMS=$(sort -n -u "$fail_file" | paste -sd,)
   rm -f "$fail_file"
+  if [[ "$rc" -ne 0 ]]; then
+    # The progress filter above only prints lines containing ERROR, so anything
+    # else yt-dlp/bash said (e.g. "bad interpreter") would be lost. Show it.
+    log_warn "Last lines of yt-dlp output (full log: $RUN_LOG):"
+    grep -v 'ETA' "$RUN_LOG" | tail -n 8 | sed 's/^/    /' >&2
+  else
+    rm -f "$RUN_LOG"
+  fi
   return "$rc"
 }
 
@@ -762,9 +823,16 @@ if [[ "$_rc" -ne 0 ]]; then
     exit 1
   else
     log_err "Download failed (exit $_rc)"
-    log_warn "If you saw '403: Forbidden': run 'youtube-dl --update' first (fixes most cases)."
-    log_warn "Still 403ing? Recent yt-dlp releases need Deno installed for YouTube's JS challenge: https://deno.land/install.sh"
-    log_warn "Still failing on this quality only? Try one quality lower, or re-run with -v for the full log."
+    if [[ "$_rc" -eq 126 || "$_rc" -eq 127 ]]; then
+      log_warn "Exit $_rc means yt-dlp (or a tool it calls) could not be executed — not a YouTube problem."
+      log_warn "Common cause: pipx venv broken by a Python upgrade. Fix: pipx reinstall-all  (or: youtube-dl --update)"
+    elif grep -qiE '403|forbidden' "${RUN_LOG:-/dev/null}" 2>/dev/null; then
+      log_warn "403 Forbidden: run 'youtube-dl --update' first (fixes most cases)."
+      log_warn "Still 403ing? yt-dlp needs Deno for YouTube's JS challenge: https://deno.land/install.sh"
+      log_warn "Or try one quality lower, or re-run with -v."
+    else
+      log_warn "See the output above (full log: ${RUN_LOG:-n/a}). Try one quality lower, or re-run with -v."
+    fi
     exit 1
   fi
 elif $IS_PLAYLIST; then
