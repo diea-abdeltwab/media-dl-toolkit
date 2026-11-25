@@ -14,6 +14,22 @@
 
 set -euo pipefail
 
+# ── PATH ─────────────────────────────────────────────────────────────────────
+# pipx exposes yt-dlp in ~/.local/bin; don't depend on the shell rc for that.
+if [[ -d "$HOME/.local/bin" ]]; then PATH="$HOME/.local/bin:$PATH"; fi
+export PATH
+
+# ── Distro-aware hints (only used in messages) ───────────────────────────────
+if command -v dnf &>/dev/null; then
+  HINT_FFMPEG_INSTALL="sudo dnf install ffmpeg   (Fedora: enable RPM Fusion, then: sudo dnf swap ffmpeg-free ffmpeg --allowerasing)"
+elif command -v pacman &>/dev/null; then
+  HINT_FFMPEG_INSTALL="sudo pacman -S ffmpeg"
+elif command -v apt &>/dev/null; then
+  HINT_FFMPEG_INSTALL="sudo apt install ffmpeg"
+else
+  HINT_FFMPEG_INSTALL="install ffmpeg with your package manager"
+fi
+
 # ── Paths ────────────────────────────────────────────────────────────────────
 YTDLP_BIN="$(command -v yt-dlp 2>/dev/null || echo "$HOME/.local/bin/yt-dlp")"
 OUT_BASE="$(pwd)/sc-downloads"
@@ -62,25 +78,48 @@ do_install() {
   log_info "Installing / updating yt-dlp..."
   mkdir -p "$HOME/.local/bin"
 
-  # 1) pacman (Arch / Manjaro)
-  if command -v pacman &>/dev/null; then
+  local venv="${PIPX_HOME:-$HOME/.local/share/pipx}/venvs/yt-dlp" ver
+
+  # 1) yt-dlp already owned by pipx -> keep using pipx (a second copy from
+  #    another tool would just shadow it).
+  if [[ -d "$venv" ]] && command -v pipx &>/dev/null; then
+    # After a Python upgrade the venv's interpreter disappears ("bad interpreter",
+    # exit 126) and pipx itself crashes on it, so --force cannot repair it.
+    if [[ ! -x "$venv/bin/python" ]]; then
+      log_warn "Broken pipx venv (its Python was removed by a system upgrade) — rebuilding..."
+      rm -rf "$venv"
+      rm -f "$HOME/.local/bin/yt-dlp"
+      hash -r
+    fi
+    log_info "yt-dlp is managed by pipx — installing the latest..."
+    pipx install --force "yt-dlp[default]" || { log_err "pipx install failed."; exit 1; }
+    log_ok "yt-dlp installed via pipx."
+
+  # 2) pacman (Arch / Manjaro)
+  elif command -v pacman &>/dev/null; then
     log_info "Arch detected — installing via pacman..."
     sudo pacman -S --noconfirm yt-dlp
     log_ok "yt-dlp installed via pacman."
 
-  # 2) pipx (safe on any distro with externally-managed Python)
+  # 3) pipx (safe on any distro with externally-managed Python; fresher than distro packages)
   elif command -v pipx &>/dev/null; then
     log_info "Installing via pipx..."
-    pipx install yt-dlp || pipx upgrade yt-dlp
+    pipx install --force "yt-dlp[default]" || { log_err "pipx install failed."; exit 1; }
     log_ok "yt-dlp installed via pipx."
 
-  # 3) pip with --break-system-packages (last resort before binary)
+  # 4) dnf (Fedora)
+  elif command -v dnf &>/dev/null; then
+    log_info "Fedora detected — installing via dnf..."
+    sudo dnf install -y yt-dlp
+    log_ok "yt-dlp installed via dnf."
+
+  # 5) pip with --break-system-packages (last resort before binary)
   elif command -v pip3 &>/dev/null; then
     log_info "Installing via pip..."
     pip3 install -q --upgrade --break-system-packages yt-dlp
     log_ok "yt-dlp installed via pip."
 
-  # 4) Download standalone binary directly from GitHub
+  # 6) Download standalone binary directly from GitHub
   else
     log_info "Downloading yt-dlp binary from GitHub..."
     curl -fsSL \
@@ -92,7 +131,17 @@ do_install() {
   fi
 
   # Re-resolve path after install so the rest of the session uses it
+  hash -r
   YTDLP_BIN="$(command -v yt-dlp 2>/dev/null || echo "$HOME/.local/bin/yt-dlp")"
+
+  # `command -v` only proves a file exists — make sure it really runs.
+  if ver="$("$YTDLP_BIN" --version 2>/dev/null)" && [[ -n "$ver" ]]; then
+    log_ok "yt-dlp $ver ($YTDLP_BIN)"
+  else
+    log_err "yt-dlp was installed but still cannot run ($YTDLP_BIN)."
+    log_info "Try: pipx reinstall-all"
+    exit 1
+  fi
   log_ok "Done! Try: sc-dl \"https://soundcloud.com/artist/track\""
 }
 
@@ -100,6 +149,19 @@ do_install() {
 check_install() {
   if [[ ! -x "$YTDLP_BIN" ]]; then
     log_err "yt-dlp not found. Run: sc-dl --install"
+    exit 1
+  fi
+  # An existing shim whose Python vanished (pipx + system Python upgrade) passes
+  # the -x test but dies with exit 126. Make sure it really runs.
+  if ! "$YTDLP_BIN" --version &>/dev/null; then
+    log_err "yt-dlp is installed but cannot run ($YTDLP_BIN) — broken pipx venv after a Python upgrade?"
+    log_info "Fix: sc-dl --update   (or: pipx reinstall-all)"
+    exit 1
+  fi
+  # ffmpeg is needed for --extract-audio and --embed-thumbnail.
+  if ! command -v ffmpeg &>/dev/null; then
+    log_err "ffmpeg not found (needed to extract audio and embed thumbnails)."
+    log_info "Install: $HINT_FFMPEG_INSTALL"
     exit 1
   fi
 }
@@ -147,6 +209,9 @@ filter_tracks() {
   || true  # don't fail if nothing matches
 }
 
+# Fail with a clear message when an option is missing its value.
+need_arg() { [[ $# -ge 2 ]] || { log_err "Option $1 requires an argument"; exit 1; }; }
+
 # ══ Entry point ═══════════════════════════════════════════════════════════════
 
 [[ $# -eq 0 ]] && { show_help; exit 0; }
@@ -171,11 +236,11 @@ COOKIES=""
 # ── Parse args ────────────────────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    -f|--file)      LINKS_FILE="$2";    shift 2 ;;
-    -o|--output)    OUT_BASE="$2";      shift 2 ;;
-    --format)       AUDIO_FORMAT="$2";  shift 2 ;;
-    --quality)      AUDIO_QUALITY="$2"; shift 2 ;;
-    --cookies)      COOKIES="$2";       shift 2 ;;
+    -f|--file)      need_arg "$@"; LINKS_FILE="$2";    shift 2 ;;
+    -o|--output)    need_arg "$@"; OUT_BASE="$2";      shift 2 ;;
+    --format)       need_arg "$@"; AUDIO_FORMAT="$2";  shift 2 ;;
+    --quality)      need_arg "$@"; AUDIO_QUALITY="$2"; shift 2 ;;
+    --cookies)      need_arg "$@"; COOKIES="$2";       shift 2 ;;
     --dry-run)      DRY_RUN=1;          shift   ;;
     -v|--verbose)   VERBOSE=1;          shift   ;;
     http*)          SINGLE_URL="$1";    shift   ;;
@@ -268,18 +333,43 @@ trap '_interrupted=1; echo ""; log_warn "Interrupted! Stopping after current tra
 # ── Download loop ─────────────────────────────────────────────────────────────
 DONE=0
 FAILED=0
+ABORTED=0
+
+# yt-dlp's output is tee'd into a log so a failure can show WHY it failed (not
+# just "Failed"). A plain pipeline is synchronous, so the log is complete when
+# it returns; the real exit code travels through a file.
+ERR_LOG="$(mktemp -t sc-dl.XXXXXX)"
+RC_FILE="$(mktemp -t sc-dl-rc.XXXXXX)"
+trap 'rm -f "$ERR_LOG" "$RC_FILE"' EXIT
 
 for url in "${URLS[@]}"; do
   [[ $_interrupted -eq 1 ]] && break
 
   log_info "($((DONE + FAILED + 1))/${TOTAL}) $url"
 
-  if "${YTDLP_CMD[@]}" "$url"; then
+  echo 1 > "$RC_FILE"
+  { rc=0; "${YTDLP_CMD[@]}" "$url" || rc=$?; echo "$rc" > "$RC_FILE"; } 2>&1 | tee "$ERR_LOG" || true
+  rc="$(cat "$RC_FILE" 2>/dev/null || echo 1)"
+
+  [[ $_interrupted -eq 1 ]] && break
+
+  if [[ $rc -eq 0 ]]; then
     DONE=$((DONE + 1))
     log_ok "Done"
   else
     FAILED=$((FAILED + 1))
-    log_warn "Failed: $url"
+    log_warn "Failed: $url (exit $rc)"
+    # progress lines contain '%'; show the last real messages
+    { grep -v '%' "$ERR_LOG" | tail -n 3 | sed 's/^/    /'; } || true
+
+    # 126/127 = yt-dlp itself cannot be executed. Every remaining track would
+    # fail identically, so stop instead of burning through the whole list.
+    if [[ $rc -eq 126 || $rc -eq 127 ]]; then
+      log_err "yt-dlp could not be executed (exit $rc) — not a SoundCloud problem. Stopping."
+      log_info "Common cause: pipx venv broken by a Python upgrade. Fix: sc-dl --update  (or: pipx reinstall-all)"
+      ABORTED=1
+      break
+    fi
   fi
 done
 
@@ -290,3 +380,5 @@ if [[ $_interrupted -eq 1 ]]; then
 fi
 
 log_ok "${BLD}${DONE} downloaded${RST}, ${FAILED} failed — saved to: ${CYN}${OUT_BASE}${RST}"
+[[ $ABORTED -eq 1 ]] && exit 1
+exit 0
